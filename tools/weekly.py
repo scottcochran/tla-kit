@@ -9,8 +9,8 @@ For each pin in PINS.json it asks upstream, and prints one Markdown report:
     registry, and the apt snapshot's index fetched;
   - whether the kept copies, of the TLAPS tarball and of cvc5's three, are still in this repository's releases,
     with their sha256 (ADR-0005 item 3; ADR-0017 item 3);
-  - a new tla2tools.jar release, a change to what the tlapm tag serves, a new cvc5 release, and a new digest
-    behind the base's tag;
+  - a new tla2tools.jar release, said to be a rolling build when it is one, a change to what the tlapm tag serves,
+    a new cvc5 release, and a new digest behind the base's tag;
   - how long ago the runtime pins were taken, against the 90-day refresh (ADR-0013 item 5);
   - each project's tla-kit pin, from the file CONSUMERS.md names for it (ADR-0014 item 6);
   - with --scan, the vulnerability scan of the current release.
@@ -75,6 +75,15 @@ def served_line(pin, now_served, name, value):
     return "**changed**: " + ("served again" if now_served else "upstream no longer serves it"), entry
 
 
+def rolling_build(name, jar_digest, rolling_jar_digest):
+    """Why a release of tlaplus/tlaplus is a rolling build, or None if nothing says it is."""
+    if jar_digest and jar_digest == rolling_jar_digest:
+        return "its jar is the `rolling` prerelease's"
+    if re.search(r"\brolling\b", name or "", re.I):
+        return f"upstream names it \"{name}\""
+    return None
+
+
 def main(argv):
     scan = argv[argv.index("--scan") + 1] if "--scan" in argv else None
     pins = {p["tool"]: p for p in json.load(open(os.path.join(ROOT, "PINS.json")))["pins"]}
@@ -91,9 +100,22 @@ def main(argv):
     out.append(f"| tla2tools.jar | {jar['version']}, `{jar['download_sha256'][:12]}` | {note} | {line} |")
     if e:
         entries.append(("tla2tools.jar", e))
-    code, latest, _ = sh("gh", "api", "repos/tlaplus/tlaplus/releases/latest", "-q", ".tag_name")
-    if code == 0 and latest and latest != jar["version"]:
-        moves.append(f"A new tla2tools.jar release: {latest} (pinned {jar['version']}). A checker move, by its own pull request.")
+    # Upstream's latest release can be a rolling build: v1.8.0 was, on 2026.12.07, with the jar of its `rolling`
+    # prerelease. Such a jar is replaced by upstream's next build, and the jar has no kept copy (ADR-0013 item 8).
+    jq = '{tag: .tag_name, name: .name, jar: ([.assets[] | select(.name == "tla2tools.jar") | .digest][0])}'
+    code, rel, _ = sh("gh", "api", "repos/tlaplus/tlaplus/releases/latest", "-q", jq)
+    rel = json.loads(rel) if code == 0 and rel else {}
+    latest = rel.get("tag")
+    if latest and latest != jar["version"]:
+        _, rolling, _ = sh("gh", "api", "repos/tlaplus/tlaplus/releases/tags/rolling", "-q",
+                           '[.assets[] | select(.name == "tla2tools.jar") | .digest][0] // ""')
+        why = rolling_build(rel.get("name"), rel.get("jar"), rolling)
+        if why:
+            moves.append(f"Upstream's latest tla2tools.jar release, {latest}, is a rolling build ({why}), not a "
+                         f"fixed release (pinned {jar['version']}). Its jar is replaced by upstream's next build, "
+                         "and the jar has no kept copy (ADR-0013 item 8), so it is not a move to take as it stands.")
+        else:
+            moves.append(f"A new tla2tools.jar release: {latest} (pinned {jar['version']}). A checker move, by its own pull request.")
 
     tl = pins["tlapm"]
     status, got = fetch_sha256(tl["upstream"])

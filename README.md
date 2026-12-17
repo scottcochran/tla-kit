@@ -253,7 +253,7 @@ With `--cli --method tools/list` before `docker`, it lists the tools in the term
 | `coverage` | TLC's per-action counts, naming the actions that never fire |
 | `state_graph` | The reachable graph of a small model as JSON |
 | `tlc_rows` | The skill's generator on a row list, as from the command line |
-| `prove` | TLAPS on a theorem or step by name, a line, a range or the whole module: success only when every obligation is proved; otherwise each unresolved obligation with its text, the backends tried and why each failed (Phase 4) |
+| `prove` | TLAPS on a theorem or step by name, a line, a range or the whole module: success only when every obligation is proved; otherwise each unresolved obligation with its text, the backends tried and why each failed (Phase 4). With `isabelle_check`, Isabelle also checks Zenon's proofs, and one it refuses is a failure |
 | `proof_check` | `tlapm --summary`: the module parses and elaborates, and how many obligations it has, without a backend (Phase 4) |
 | `proof_results` | The skill's proof generator, as from the command line: the dated proof results file, written only when every obligation is proved (Phase 4) |
 | `flip_test` | The skill's flip test: each mutation's hypothesis flipped on a copy, and the proof must break where it should (Phase 4) |

@@ -873,6 +873,31 @@ def fallback_warnings(obligations):
     return out
 
 
+def isabelle_outcome(out, obligations):
+    """What Isabelle said of Zenon's proofs (-C). The builds of tlapm this image has shipped exit 0 and print "All N
+    obligations proved" when Isabelle refuses one (tlapm issue #345), so the answer is read from the messages. A
+    refused obligation gets the status "refused", which settles nothing. Only the line that says the check ended
+    without an error accepts: a check that was cancelled, failed or said nothing is an error, not a success."""
+    blocks, _ = toolbox_blocks(out)
+    said = [b["msg"].strip() for b in blocks if b.get("type") in ("warning", "error") and b.get("msg")]
+    refusals = [(int(m.group(1)), msg) for msg in said
+                for m in [re.search(r"rejected the proof of obligation (\d+)", msg)] if m]
+    for n, msg in refusals:
+        for o in obligations:
+            if o["id"] == n:
+                o["status"] = "refused"
+                o["attempts"].append({"prover": "isabelle", "status": "refused", "method": "-C", "reason": msg})
+    zenon = sum(any(x["prover"] == "zenon" and x["status"] == "proved" for x in o["attempts"]) for o in obligations)
+    done = any(msg.startswith("Proof checking done. No errors found.") for msg in said)
+    nonzero = "Isabelle/TLA+ returned non-zero exit code" in out
+    outcome = "refused" if refusals else "accepted" if done and not nonzero else "error"
+    return {"outcome": outcome, "zenon_proofs": zenon, "refused": [n for n, _ in refusals],
+            "messages": [m for m in said if not m.startswith("Checking the proofs with Isabelle")],
+            "note": "only Zenon's proofs are checked, not those of SMT or LS4"
+                    + ("; tlapm names the first refusal only, so others may follow once it is mended"
+                       if refusals else "")}
+
+
 def tool_prove(a):
     spec_dir, module = module_path(a["module"])
     if sum(k in a for k in ("theorem", "line", "from_line")) > 1:
@@ -896,7 +921,9 @@ def tool_prove(a):
         cmd += ["--stretch", str(float(a["stretch"]))]
     if a.get("isabelle_check"):
         cmd.append("-C")
-    if a.get("nofp"):
+    # Isabelle checks only the proofs made in this run, and tlapm records a proof it refused as a success: from the
+    # cache, a refused proof would come back as proved, with "No errors found". So a checked run never reads it.
+    if a.get("nofp") or a.get("isabelle_check"):
         cmd.append("--nofp")
     cmd.append(module + ".tla")
     lock = hold_cache((cache, module))
@@ -909,18 +936,20 @@ def tool_prove(a):
         raise Cancelled()
     total, obligations, complete = read_toolbox(out)
     errors = [l for l in out.splitlines() if l.startswith("[ERROR]")]
+    isabelle = isabelle_outcome(out, obligations) if a.get("isabelle_check") else None
     settled = {"proved", "trivial"}
     unresolved = [o for o in obligations if o["status"] not in settled]
-    success = (code == 0 and not timed_out and complete and not errors and bool(total) and not unresolved)
+    success = (code == 0 and not timed_out and complete and not errors and bool(total) and not unresolved
+               and (isabelle is None or isabelle["outcome"] == "accepted"))
     verdict = ("timeout" if timed_out else "proved" if success else
-               "failed" if (unresolved or errors) and complete else "error")
+               "failed" if (unresolved or errors or (isabelle and isabelle["refused"])) and complete else "error")
     counts = {"total": total, "proved": sum(o["status"] == "proved" for o in obligations),
               "trivial": sum(o["status"] == "trivial" for o in obligations),
               "failed": sum(o["status"] == "failed" for o in obligations), "unresolved": len(unresolved),
               "from_cache": sum(o["cached"] for o in obligations)}
     return {"module": rel(os.path.join(spec_dir, module + ".tla")), "scope": scope, "success": success,
             "verdict": verdict, "counts": counts, "unresolved": unresolved,
-            "warnings": fallback_warnings(obligations),
+            "isabelle_check": isabelle, "warnings": fallback_warnings(obligations),
             "messages": [l for l in out.splitlines() if re.match(r"\[(ERROR|WARNING|INFO)\]", l)],
             "exit": code, "output_complete": complete, "seconds": round(time.time() - t0, 1), "prover": pv,
             "cache": cache, "command": " ".join(cmd[1:]),
@@ -1101,7 +1130,9 @@ TOOLS = [
              "line": {"type": "integer"}, "from_line": {"type": "integer"}, "to_line": {"type": "integer"},
              "threads": {"type": "integer"}, "stretch": {"type": "number", "description": "Multiply every "
                                                                                         "backend's time limit"},
-             "isabelle_check": {"type": "boolean", "description": "Check the proofs in Isabelle (-C)"},
+             "isabelle_check": {"type": "boolean", "description":
+                                "Have Isabelle check Zenon's proofs (-C), not those of SMT or LS4. A refused proof is "
+                                "a failure. Every proof is made again, as with nofp"},
              "nofp": {"type": "boolean", "description": "Ignore the cache's earlier results"},
              "timeout": TIMEOUT}, ["module"])),
     ("proof_check", tool_proof_check, "Check that a proof module parses and elaborates, and count its obligations, "

@@ -6,12 +6,15 @@
 It starts the server as `tla-kit mcp` (or server/tla_kit_mcp.py beside it) on a project made in a temporary
 directory: the skill's fixture under spec/, with a copy of its proof whose NextBounded step is broken, under two
 module names. Each failing run uses --stretch 3, so that SMT's 5 s limit becomes 15 s and the run can be overlapped,
-cancelled and timed out. Responses are read as they come, in any order.
+cancelled and timed out. Responses are read as they come, in any order. A third module holds a false lemma that
+Zenon "proves" and Isabelle refuses (tlapm issue #345), for isabelle_check.
 
   ProveRequests property   test
   AtMostOneAnswer          a cancel during a run, while waiting for the cache, and after the response: no response
                            for a cancelled request, and nothing after a response
-  SuccessOnlyComplete      a broken step is a failure, though tlapm exits 0; a timed-out run is a timeout
+  SuccessOnlyComplete      a broken step is a failure, though tlapm exits 0; a timed-out run is a timeout; a proof
+                           Isabelle refuses is a failure, though tlapm says every obligation is proved, and stays
+                           one when the cache holds it as a success
   NoProcessOutlives        after every answer and every cancel, no tlapm and no backend is alive
   OneWriterPerCache        two runs of one module at once take turns; two modules run side by side
   NothingInProject         nothing is written into the project
@@ -33,6 +36,19 @@ SKILL = os.environ.get("TLA_KIT_SKILL") or os.path.join(os.path.dirname(HERE), "
 FIXTURE = os.path.join(SKILL, "assets", "selftest")
 BACKENDS = ("tlapm", "z3", "zenon", "poly", "isabelle", "ls4")
 failures = []
+# The second lemma is false (p = TRUE, x = 1, A = C = {}, B = A2 = B2 = {1}), and Zenon 0.8.4 emits a proof of it:
+# https://github.com/tlaplus/tlapm/issues/345
+REFUSED = r"""---- MODULE Refused_proof ----
+EXTENDS TLAPS
+LEMMA Good == ASSUME NEW p, NEW q, p, p => q PROVE q
+  BY Zenon
+LEMMA Bug == ASSUME NEW p, NEW x, NEW A, NEW B, NEW C, NEW A2, NEW B2,
+                    p => (B2 = B \cup {x} /\ A2 = A \cup {x}),
+                    p, x \in B, C \subseteq B
+             PROVE  A2 = A /\ B2 = B
+  BY Zenon
+====
+"""
 
 
 def check(name, cond, detail=""):
@@ -172,7 +188,39 @@ def settled(c, name):
           {"alive": alive, "zombies": zombies})
 
 
+def isabelle_messages():
+    """isabelle_outcome on the messages tlapm can print, including those no live run here brings about."""
+    sys.path.insert(0, HERE)
+    import tla_kit_mcp as server
+
+    def outcome(*msgs, after=""):
+        blocks = "".join(f"@!!BEGIN\n@!!type:warning\n@!!msg:{m}\n@!!END\n\n" for m in
+                         ("Checking the proofs with Isabelle. This may take a long time.",) + msgs)
+        obligations = [{"id": n, "status": "proved", "attempts": [{"prover": "zenon", "status": "proved"}]}
+                       for n in (8, 9)]
+        r = server.isabelle_outcome(blocks + after, obligations)
+        return r["outcome"], r["refused"], [o["status"] for o in obligations]
+
+    done = "Proof checking done. No errors found."
+    refused = 'Isabelle/TLA+ rejected the proof of obligation 9.\nSee "isabelle.log" for details.'
+    nonzero = "Warning: Isabelle/TLA+ returned non-zero exit code\n"
+    both, ok = ["proved", "proved"], "Isabelle's messages: "
+    for name, got, want in (
+            ("a finished check is accepted", outcome(done), ("accepted", [], both)),
+            ("a refusal names its obligation", outcome(refused, after=nonzero),
+             ("refused", [9], ["proved", "refused"])),
+            ("a refusal wins over the closing line", outcome(refused, done), ("refused", [9], ["proved", "refused"])),
+            ("a non-zero exit is an error", outcome(done, after=nonzero), ("error", [], both)),
+            ("an unexpected error is an error", outcome("Unexpected error while checking proofs."),
+             ("error", [], both)),
+            ("a cancelled check is an error", outcome("Proof checking was cancelled by the user."),
+             ("error", [], both)),
+            ("silence is an error", outcome(), ("error", [], both))):
+        check(ok + name, got == want, {"got": got, "want": want})
+
+
 def main():
+    isabelle_messages()
     project = tempfile.mkdtemp(prefix="tla-kit-prove-test-")
     spec = os.path.join(project, "spec")
     os.makedirs(spec)
@@ -187,6 +235,8 @@ def main():
     with open(os.path.join(spec, "Bad_proof.tla"), "w") as f:
         f.write("---- MODULE Bad_proof ----\nEXTENDS Counter, TLAPS\nTHEOREM T == Init => TypeOK\n"
                 "  BY DEF Init, TypeOKK\n====\n")
+    with open(os.path.join(spec, "Refused_proof.tla"), "w") as f:
+        f.write(REFUSED)
     # A clean copy of the fixture, for the generators, which write results files into it.
     spec2 = os.path.join(project, "spec2")
     os.makedirs(spec2)
@@ -228,6 +278,34 @@ def main():
         m, _ = c.wait(c.prove({"module": "spec/Counter_proof.tla", "theorem": "<1>1"}))
         s, err, text = result(m)
         check("prove: an ambiguous step name is refused", err and "give the lines" in text, text)
+
+        # SuccessOnlyComplete, with isabelle_check: the first run, without it, puts the false lemma's proof into the
+        # cache as a success. A checked run must not take it from there, and neither must the one after a refusal.
+        false = {"module": "spec/Refused_proof.tla"}
+        m, _ = c.wait(c.prove(false))
+        s, err, text = result(m)
+        check("isabelle_check: without it Zenon's proof of a false lemma passes, and is cached", not err
+              and s["success"] and s.get("isabelle_check") is None, text[:600])
+        for name in ("a proof Isabelle refuses fails, though the cache holds it as a success", "and again, run twice"):
+            m, _ = c.wait(c.prove(dict(false, isabelle_check=True)))
+            s, err, text = result(m)
+            s = s or {}
+            u, i = s.get("unresolved", []), s.get("isabelle_check") or {}
+            check("isabelle_check: " + name, not err and not s["success"] and s["verdict"] == "failed"
+                  and s["exit"] == 0 and s["counts"]["from_cache"] == 0 and i.get("outcome") == "refused"
+                  and [(o["status"], o["location"]["line"]) for o in u] == [("refused", 9)]
+                  and "rejected the proof" in u[0]["attempts"][-1]["reason"], text[:1200])
+        m, _ = c.wait(c.prove(dict(false, theorem="Good", isabelle_check=True)))
+        s, err, text = result(m)
+        check("isabelle_check: a proof Isabelle accepts is a success", not err and s["success"]
+              and [(s.get("isabelle_check") or {}).get(k) for k in ("outcome", "zenon_proofs")] == ["accepted", 1],
+              text[:900])
+        m, _ = c.wait(c.prove({"module": "spec/Counter_proof.tla", "isabelle_check": True}))
+        s, err, text = result(m)
+        check("isabelle_check: the fixture's whole module is a success", not err and s["success"]
+              and s["counts"]["total"] == 19
+              and (s.get("isabelle_check") or {}).get("outcome") == "accepted", text[:900])
+        settled(c, "after Isabelle's checks")
 
         # SuccessOnlyComplete, NoProcessOutlives: a timeout kills the whole group.
         m, _ = c.wait(c.prove(dict(slow, timeout=4)))
